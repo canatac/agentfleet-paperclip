@@ -651,6 +651,50 @@ function parseCostUsd(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+/**
+ * Prices of the model of an agent, in USD per million tokens (adapterConfig
+ * pricing, AgentFleet #995). Hermes reports no cost for a custom provider
+ * (Mistral on an OpenAI-compatible URL): the adapter prices the tokens itself.
+ */
+export type GatewayPricing = {
+  inputUsdPerMTok: number;
+  cachedInputUsdPerMTok: number;
+  outputUsdPerMTok: number;
+};
+
+export function parsePricing(value: unknown): GatewayPricing | null {
+  let source = value;
+  if (typeof source === "string") {
+    try {
+      source = JSON.parse(source);
+    } catch {
+      return null;
+    }
+  }
+  const record = asRecord(source);
+  if (!record) return null;
+  const read = (key: string): number | null => {
+    const raw = record[key];
+    const parsed = typeof raw === "number" ? raw : typeof raw === "string" ? Number.parseFloat(raw) : Number.NaN;
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+  };
+  const input = read("inputUsdPerMTok");
+  const output = read("outputUsdPerMTok");
+  if (input === null || output === null) return null;
+  return { inputUsdPerMTok: input, cachedInputUsdPerMTok: read("cachedInputUsdPerMTok") ?? input, outputUsdPerMTok: output };
+}
+
+/** The cost of the tokens of a run at the prices of its agent, in USD. */
+export function priceUsage(usage: UsageSummary | undefined, pricing: GatewayPricing | null): number | null {
+  if (!usage || !pricing) return null;
+  const cached = usage.cachedInputTokens ?? 0;
+  const micro =
+    usage.inputTokens * pricing.inputUsdPerMTok +
+    cached * pricing.cachedInputUsdPerMTok +
+    usage.outputTokens * pricing.outputUsdPerMTok;
+  return Math.round(micro) / 1_000_000;
+}
+
 function extractSessionId(value: unknown): string | null {
   const record = asRecord(value);
   return nonEmpty(record?.session_id) ?? nonEmpty(record?.sessionId) ?? nonEmpty(asRecord(record?.data)?.session_id);
@@ -679,6 +723,7 @@ export function mapFinalResultForTest(input: {
   sessionKey: string | null;
   strategy: SessionKeyStrategy;
   redactText?: TextRedactor;
+  pricing?: GatewayPricing | null;
 }): AdapterExecutionResult {
   const redactText = input.redactText ?? sanitizeSensitiveText;
   const payload = input.terminal.payload ?? {};
@@ -690,7 +735,10 @@ export function mapFinalResultForTest(input: {
   const sessionDisplayId = sessionId ? redactText(sessionId) : null;
   const mapped = terminalResultCode(input.terminal.status);
   const usage = parseUsage(payload);
-  const costUsd = parseCostUsd(payload);
+  const reportedCostUsd = parseCostUsd(payload);
+  // A cost Hermes reports wins; otherwise the prices of the agent (#995).
+  const pricedCostUsd = reportedCostUsd === null ? priceUsage(usage, input.pricing ?? null) : null;
+  const costUsd = reportedCostUsd ?? pricedCostUsd;
 
   // H3 FIX: If run completed but no explicit final response, fail with MISSING_FINAL_RESPONSE
   const errorMessage = !hasFinalResponse && input.terminal.status === "completed"
@@ -738,6 +786,7 @@ export function mapFinalResultForTest(input: {
       output: output ?? "",
       usage: usage ?? null,
       cost_usd: costUsd,
+      cost_source: reportedCostUsd !== null ? "hermes" : pricedCostUsd !== null ? "adapter_pricing" : null,
     },
   };
 }
@@ -997,5 +1046,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     sessionKey,
     strategy,
     redactText,
+    pricing: parsePricing(ctx.config.pricing),
   });
 }
