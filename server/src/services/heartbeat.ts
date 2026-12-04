@@ -24648,298 +24648,322 @@ export function heartbeatService(
         );
 
         const finalizedRun = persistedRun ?? (await getRun(run.id));
-        if (finalizedRun) {
-          await appendRunEvent(finalizedRun, {
-            eventType: "lifecycle",
-            stream: "system",
-            level: outcome === "succeeded" ? "info" : "error",
-            message: `run ${outcome}`,
-            payload: {
-              status,
-              exitCode: adapterResult.exitCode,
-            },
-          });
-          try {
-            await completeSkillTestRunForHeartbeatOutcome({
-              run: finalizedRun,
-              issueId,
-              issueWorkMode: issueRef?.workMode ?? null,
-              outcome,
-              error: runErrorMessage,
+        // AF-COST-004 (canatac/paperclip-fleet#1011): the run has left the
+        // running state, so the outer catch can no longer finalize it and
+        // returns early. Record the run's cost before the error goes on, or a
+        // throwing step after finalization loses the run's cost event.
+        try {
+          if (finalizedRun) {
+            await appendRunEvent(finalizedRun, {
+              eventType: "lifecycle",
+              stream: "system",
+              level: outcome === "succeeded" ? "info" : "error",
+              message: `run ${outcome}`,
+              payload: {
+                status,
+                exitCode: adapterResult.exitCode,
+              },
             });
-          } catch (err) {
-            logger.warn(
-              { err, runId: finalizedRun.id, issueId },
-              "failed to complete skill test run after heartbeat finalization",
-            );
-            await onLog(
-              "stderr",
-              `[paperclip] Failed to complete skill test run: ${err instanceof Error ? err.message : String(err)}\n`,
-            );
-          }
-          const livenessRun = finalizedRun;
-          await refreshContinuationSummaryForRun(livenessRun, agent);
-          const skipRunIssueComment =
-            parseObject(livenessRun.contextSnapshot).skipIssueComment === true;
-          let resolvedPresentationDecision: RunPresentationDecision | null =
-            null;
-          try {
-            const existingRunComment = issueId
-              ? await findRunIssueComment(
+            try {
+              await completeSkillTestRunForHeartbeatOutcome({
+                run: finalizedRun,
+                issueId,
+                issueWorkMode: issueRef?.workMode ?? null,
+                outcome,
+                error: runErrorMessage,
+              });
+            } catch (err) {
+              logger.warn(
+                { err, runId: finalizedRun.id, issueId },
+                "failed to complete skill test run after heartbeat finalization",
+              );
+              await onLog(
+                "stderr",
+                `[paperclip] Failed to complete skill test run: ${err instanceof Error ? err.message : String(err)}\n`,
+              );
+            }
+            const livenessRun = finalizedRun;
+            await refreshContinuationSummaryForRun(livenessRun, agent);
+            const skipRunIssueComment =
+              parseObject(livenessRun.contextSnapshot).skipIssueComment === true;
+            let resolvedPresentationDecision: RunPresentationDecision | null =
+              null;
+            try {
+              const existingRunComment = issueId
+                ? await findRunIssueComment(
+                    livenessRun.id,
+                    livenessRun.companyId,
+                    issueId,
+                    persistedResultJson,
+                  )
+                : null;
+              const finalAgentMessage =
+                await findLatestCompletedFinalAgentMessage(
                   livenessRun.id,
                   livenessRun.companyId,
-                  issueId,
-                  persistedResultJson,
-                )
-              : null;
-            const finalAgentMessage =
-              await findLatestCompletedFinalAgentMessage(
-                livenessRun.id,
-                livenessRun.companyId,
-              );
-            const externalChatPresentationContext =
-              isExternalChatPresentationContext(livenessRun.contextSnapshot);
-            const externalChatPresentationAuthorization =
-              issueId && externalChatPresentationContext
-                ? await resolveChatRunPresentationAuthorizationReason(db, {
+                );
+              const externalChatPresentationContext =
+                isExternalChatPresentationContext(livenessRun.contextSnapshot);
+              const externalChatPresentationAuthorization =
+                issueId && externalChatPresentationContext
+                  ? await resolveChatRunPresentationAuthorizationReason(db, {
+                      companyId: livenessRun.companyId,
+                      issueId,
+                      runId: livenessRun.id,
+                    })
+                  : null;
+              const resolved = resolveHeartbeatRunResponse({
+                resultJson: persistedResultJson,
+                conversationTurnFinished: isConversation(issueContext) &&
+                  persistedResultJson?.finalizationReasonCode === "conversation_turn_finished",
+                existingComment: existingRunComment,
+                finalAgentMessage,
+                preferFinalResponseOverExistingComment:
+                  externalChatPresentationContext,
+                externalChatReviewResponseSummaryAuthorized:
+                  persistedResultJson?.finalizationReasonCode ===
+                    "governed_response_waiting" &&
+                  externalChatPresentationAuthorization ===
+                    CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
+                externalChatResponseWakeSummaryAuthorized:
+                  Boolean(adapterResult.nativeFinalization) &&
+                  externalChatPresentationAuthorization ===
+                    CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
+              });
+              let presentationDecision: RunPresentationDecision =
+                resolved.decision;
+
+              if (
+                issueId &&
+                !skipRunIssueComment &&
+                presentationDecision.commentAction === "create" &&
+                resolved.text
+              ) {
+                // The presentation resolver exposes only the final assistant
+                // surface selected from completed final messages or accepted
+                // semantic results. For an exactly bound external-chat run,
+                // authorize that narrow presentation as the provider reply;
+                // ordinary internal runs retain the private default.
+                const presentationAuthorizationReason =
+                  await resolveChatRunPresentationAuthorizationReason(db, {
                     companyId: livenessRun.companyId,
                     issueId,
                     runId: livenessRun.id,
-                  })
-                : null;
-            const resolved = resolveHeartbeatRunResponse({
-              resultJson: persistedResultJson,
-              conversationTurnFinished: isConversation(issueContext) &&
-                persistedResultJson?.finalizationReasonCode === "conversation_turn_finished",
-              existingComment: existingRunComment,
-              finalAgentMessage,
-              preferFinalResponseOverExistingComment:
-                externalChatPresentationContext,
-              externalChatReviewResponseSummaryAuthorized:
-                persistedResultJson?.finalizationReasonCode ===
-                  "governed_response_waiting" &&
-                externalChatPresentationAuthorization ===
-                  CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
-              externalChatResponseWakeSummaryAuthorized:
-                Boolean(adapterResult.nativeFinalization) &&
-                externalChatPresentationAuthorization ===
-                  CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
-            });
-            let presentationDecision: RunPresentationDecision =
-              resolved.decision;
-
-            if (
-              issueId &&
-              !skipRunIssueComment &&
-              presentationDecision.commentAction === "create" &&
-              resolved.text
-            ) {
-              // The presentation resolver exposes only the final assistant
-              // surface selected from completed final messages or accepted
-              // semantic results. For an exactly bound external-chat run,
-              // authorize that narrow presentation as the provider reply;
-              // ordinary internal runs retain the private default.
-              const presentationAuthorizationReason =
-                await resolveChatRunPresentationAuthorizationReason(db, {
-                  companyId: livenessRun.companyId,
+                  });
+                const comment = await issuesSvc.addComment(
                   issueId,
-                  runId: livenessRun.id,
-                });
-              const comment = await issuesSvc.addComment(
-                issueId,
-                resolved.text,
-                { agentId: agent.id, runId: livenessRun.id },
-                { authorizationReason: presentationAuthorizationReason },
-              );
-              presentationDecision = {
-                ...presentationDecision,
-                commentId: comment.id,
-                reasonCodes: [
-                  ...presentationDecision.reasonCodes,
-                  "resolved_response_materialized",
-                ],
-              };
-              await logActivity(db, {
-                companyId: livenessRun.companyId,
-                actorType: "agent",
-                actorId: agent.id,
-                agentId: agent.id,
-                runId: livenessRun.id,
-                issueId,
-                action: "issue.comment_added",
-                entityType: "issue",
-                entityId: issueId,
-                details: {
+                  resolved.text,
+                  { agentId: agent.id, runId: livenessRun.id },
+                  { authorizationReason: presentationAuthorizationReason },
+                );
+                presentationDecision = {
+                  ...presentationDecision,
                   commentId: comment.id,
-                  bodySnippet: comment.body.slice(0, 120),
-                  identifier: issueRef?.identifier ?? null,
-                  issueTitle: issueRef?.title ?? null,
-                  authorizationReason: presentationAuthorizationReason,
-                  source: "run_presentation_resolver",
-                  presentationSource: presentationDecision.chosenSource,
-                },
-              });
-            } else if (presentationDecision.commentAction === "create") {
-              presentationDecision = {
-                ...presentationDecision,
-                commentAction: "none",
-                reasonCodes: [
-                  ...presentationDecision.reasonCodes,
-                  skipRunIssueComment
-                    ? "issue_comment_suppressed"
-                    : "run_has_no_issue",
-                ],
-              };
-            }
+                  reasonCodes: [
+                    ...presentationDecision.reasonCodes,
+                    "resolved_response_materialized",
+                  ],
+                };
+                await logActivity(db, {
+                  companyId: livenessRun.companyId,
+                  actorType: "agent",
+                  actorId: agent.id,
+                  agentId: agent.id,
+                  runId: livenessRun.id,
+                  issueId,
+                  action: "issue.comment_added",
+                  entityType: "issue",
+                  entityId: issueId,
+                  details: {
+                    commentId: comment.id,
+                    bodySnippet: comment.body.slice(0, 120),
+                    identifier: issueRef?.identifier ?? null,
+                    issueTitle: issueRef?.title ?? null,
+                    authorizationReason: presentationAuthorizationReason,
+                    source: "run_presentation_resolver",
+                    presentationSource: presentationDecision.chosenSource,
+                  },
+                });
+              } else if (presentationDecision.commentAction === "create") {
+                presentationDecision = {
+                  ...presentationDecision,
+                  commentAction: "none",
+                  reasonCodes: [
+                    ...presentationDecision.reasonCodes,
+                    skipRunIssueComment
+                      ? "issue_comment_suppressed"
+                      : "run_has_no_issue",
+                  ],
+                };
+              }
 
-            await db
-              .update(heartbeatRuns)
-              .set({
-                resultJson: {
-                  ...persistedResultJson,
-                  presentationDecision,
-                },
-                updatedAt: new Date(),
-              })
-              .where(eq(heartbeatRuns.id, livenessRun.id));
-            await appendRunEvent(livenessRun, {
-              eventType: "run.presentation.resolved",
-              stream: "system",
-              level: "info",
-              message: "run presentation resolved",
-              payload: { presentationDecision },
-            });
-            resolvedPresentationDecision = presentationDecision;
-          } catch (err) {
-            await onLog(
-              "stderr",
-              `[paperclip] Failed to resolve run presentation: ${err instanceof Error ? err.message : String(err)}\n`,
-            );
-          }
-          if (outcome === "failed" && isMaxTurnExhaustionRun(livenessRun)) {
-            const policy = parseMaxTurnContinuationPolicy(agent);
-            if (policy.enabled && policy.maxAttempts > 0) {
-              await scheduleBoundedRetryForRun(livenessRun, agent, {
-                retryReason: MAX_TURN_CONTINUATION_RETRY_REASON,
-                wakeReason: MAX_TURN_CONTINUATION_WAKE_REASON,
-                maxAttempts: policy.maxAttempts,
-                delayMs: policy.delayMs,
-              });
-            } else {
+              await db
+                .update(heartbeatRuns)
+                .set({
+                  resultJson: {
+                    ...persistedResultJson,
+                    presentationDecision,
+                  },
+                  updatedAt: new Date(),
+                })
+                .where(eq(heartbeatRuns.id, livenessRun.id));
               await appendRunEvent(livenessRun, {
-                eventType: "lifecycle",
+                eventType: "run.presentation.resolved",
                 stream: "system",
-                level: "warn",
-                message:
-                  "Max-turn continuation suppressed because the policy is disabled",
-                payload: {
+                level: "info",
+                message: "run presentation resolved",
+                payload: { presentationDecision },
+              });
+              resolvedPresentationDecision = presentationDecision;
+            } catch (err) {
+              await onLog(
+                "stderr",
+                `[paperclip] Failed to resolve run presentation: ${err instanceof Error ? err.message : String(err)}\n`,
+              );
+            }
+            if (outcome === "failed" && isMaxTurnExhaustionRun(livenessRun)) {
+              const policy = parseMaxTurnContinuationPolicy(agent);
+              if (policy.enabled && policy.maxAttempts > 0) {
+                await scheduleBoundedRetryForRun(livenessRun, agent, {
                   retryReason: MAX_TURN_CONTINUATION_RETRY_REASON,
-                  policy,
-                },
-              });
-            }
-          } else if (
-            outcome === "failed" &&
-            readTransientRecoveryContractFromRun(livenessRun)
-          ) {
-            await scheduleBoundedRetryForRun(livenessRun, agent);
-          } else if (
-            outcome === "failed" &&
-            !legacyExecutionNeedsReconciliation(livenessRun)
-          ) {
-            await scheduleInteractionContinuationInfrastructureRetryIfEligible(
-              livenessRun,
-              agent,
-            );
-          }
-          const issueCommentPolicyResult = await finalizeIssueCommentPolicy(
-            livenessRun,
-            agent,
-            resolvedPresentationDecision,
-          );
-          const conversationSettled = await settleConversationTurn(db, livenessRun);
-          await releaseIssueExecutionAndPromote(livenessRun, {
-            suppressImmediateRecovery: conversationSettled ||
-              readNonEmptyString(
-                parseObject(livenessRun.contextSnapshot).goalControlRequestId,
-              ) !== null ||
-              parseObject(livenessRun.contextSnapshot)
-                .resumeSessionGoalHeartbeat === true,
-          });
-          if (!conversationSettled) {
-          await handleRunLivenessContinuation(livenessRun);
-          await handleIssueReviewPathDisposition(livenessRun);
-          await handleSuccessfulRunHandoff(
-            issueCommentPolicyResult.outcome === "retry_queued" ||
-              issueCommentPolicyResult.outcome === "retry_exhausted"
-              ? {
-                  ...livenessRun,
-                  issueCommentStatus: issueCommentPolicyResult.outcome,
-                }
-              : livenessRun,
-            agent,
-          );
-          }
-          if (
-            outcome === "succeeded" &&
-            issueId &&
-            parseObject(adapterResult.resultJson).goalRolloverRequired === true
-          ) {
-            const rolloverProjection = await runnerGoalService(db).projection(
-              livenessRun.companyId,
-              issueId,
-              agent.id,
-            );
-            if (rolloverProjection?.goal?.status === "active") {
-              await enqueueWakeup(agent.id, {
-                source: "automation",
-                triggerDetail: "system",
-                reason: "goal_control",
-                payload: {
-                  issueId,
-                  intent: "goal_rollover",
-                  predecessorRunId: livenessRun.id,
-                },
-                idempotencyKey: `goal_rollover:${livenessRun.id}`,
-                requestedByActorType: "system",
-                contextSnapshot: {
-                  issueId,
-                  taskKey: issueId,
-                  resumeSessionGoalHeartbeat: true,
-                  skipIssueComment: true,
-                  goalRolloverFromRunId: livenessRun.id,
-                },
-              });
-            }
-          }
-
-          // Dependency wake re-check: if this run's issue was marked done mid-run,
-          // the route-time `issue_blockers_resolved` wake may have been gated by
-          // workspace finalization or merged into this run. Reuse the level-triggered
-          // dependency backstop so finalize and periodic recovery share idempotency,
-          // readiness, active-path, and observability rules.
-          if (issueId && finalizedRun) {
-            try {
-              const blockerIssueStatus = await db
-                .select({ status: issues.status })
-                .from(issues)
-                .where(eq(issues.id, issueId))
-                .then((rows) => rows[0]?.status ?? null);
-              if (blockerIssueStatus === "done") {
-                await recovery.reconcileResolvedDependencyWakeBackstop({
-                  runId: finalizedRun.id,
-                  companyId: finalizedRun.companyId,
-                  blockerIssueId: issueId,
-                  source: "workspace.finalize",
+                  wakeReason: MAX_TURN_CONTINUATION_WAKE_REASON,
+                  maxAttempts: policy.maxAttempts,
+                  delayMs: policy.delayMs,
+                });
+              } else {
+                await appendRunEvent(livenessRun, {
+                  eventType: "lifecycle",
+                  stream: "system",
+                  level: "warn",
+                  message:
+                    "Max-turn continuation suppressed because the policy is disabled",
+                  payload: {
+                    retryReason: MAX_TURN_CONTINUATION_RETRY_REASON,
+                    policy,
+                  },
                 });
               }
-            } catch (finalizeWakeErr) {
-              logger.warn(
-                { err: finalizeWakeErr, runId: run.id, issueId },
-                "failed to evaluate dependent wakes after workspace_finalize",
+            } else if (
+              outcome === "failed" &&
+              readTransientRecoveryContractFromRun(livenessRun)
+            ) {
+              await scheduleBoundedRetryForRun(livenessRun, agent);
+            } else if (
+              outcome === "failed" &&
+              !legacyExecutionNeedsReconciliation(livenessRun)
+            ) {
+              await scheduleInteractionContinuationInfrastructureRetryIfEligible(
+                livenessRun,
+                agent,
               );
             }
+            const issueCommentPolicyResult = await finalizeIssueCommentPolicy(
+              livenessRun,
+              agent,
+              resolvedPresentationDecision,
+            );
+            const conversationSettled = await settleConversationTurn(db, livenessRun);
+            await releaseIssueExecutionAndPromote(livenessRun, {
+              suppressImmediateRecovery: conversationSettled ||
+                readNonEmptyString(
+                  parseObject(livenessRun.contextSnapshot).goalControlRequestId,
+                ) !== null ||
+                parseObject(livenessRun.contextSnapshot)
+                  .resumeSessionGoalHeartbeat === true,
+            });
+            if (!conversationSettled) {
+            await handleRunLivenessContinuation(livenessRun);
+            await handleIssueReviewPathDisposition(livenessRun);
+            await handleSuccessfulRunHandoff(
+              issueCommentPolicyResult.outcome === "retry_queued" ||
+                issueCommentPolicyResult.outcome === "retry_exhausted"
+                ? {
+                    ...livenessRun,
+                    issueCommentStatus: issueCommentPolicyResult.outcome,
+                  }
+                : livenessRun,
+              agent,
+            );
+            }
+            if (
+              outcome === "succeeded" &&
+              issueId &&
+              parseObject(adapterResult.resultJson).goalRolloverRequired === true
+            ) {
+              const rolloverProjection = await runnerGoalService(db).projection(
+                livenessRun.companyId,
+                issueId,
+                agent.id,
+              );
+              if (rolloverProjection?.goal?.status === "active") {
+                await enqueueWakeup(agent.id, {
+                  source: "automation",
+                  triggerDetail: "system",
+                  reason: "goal_control",
+                  payload: {
+                    issueId,
+                    intent: "goal_rollover",
+                    predecessorRunId: livenessRun.id,
+                  },
+                  idempotencyKey: `goal_rollover:${livenessRun.id}`,
+                  requestedByActorType: "system",
+                  contextSnapshot: {
+                    issueId,
+                    taskKey: issueId,
+                    resumeSessionGoalHeartbeat: true,
+                    skipIssueComment: true,
+                    goalRolloverFromRunId: livenessRun.id,
+                  },
+                });
+              }
+            }
+
+            // Dependency wake re-check: if this run's issue was marked done mid-run,
+            // the route-time `issue_blockers_resolved` wake may have been gated by
+            // workspace finalization or merged into this run. Reuse the level-triggered
+            // dependency backstop so finalize and periodic recovery share idempotency,
+            // readiness, active-path, and observability rules.
+            if (issueId && finalizedRun) {
+              try {
+                const blockerIssueStatus = await db
+                  .select({ status: issues.status })
+                  .from(issues)
+                  .where(eq(issues.id, issueId))
+                  .then((rows) => rows[0]?.status ?? null);
+                if (blockerIssueStatus === "done") {
+                  await recovery.reconcileResolvedDependencyWakeBackstop({
+                    runId: finalizedRun.id,
+                    companyId: finalizedRun.companyId,
+                    blockerIssueId: issueId,
+                    source: "workspace.finalize",
+                  });
+                }
+              } catch (finalizeWakeErr) {
+                logger.warn(
+                  { err: finalizeWakeErr, runId: run.id, issueId },
+                  "failed to evaluate dependent wakes after workspace_finalize",
+                );
+              }
+            }
           }
+        } catch (err) {
+          if (finalizedRun) {
+            await updateRuntimeState(
+              agent,
+              finalizedRun,
+              adapterResult,
+              {
+                legacySessionId: nextSessionState.legacySessionId,
+              },
+              normalizedUsage,
+            ).catch((costErr) => {
+              logger.error(
+                { err: costErr, runId: run.id },
+                "failed to record the run's cost after a step after its finalization failed",
+              );
+            });
+          }
+          throw err;
         }
 
         if (finalizedRun) {
