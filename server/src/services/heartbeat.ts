@@ -13479,20 +13479,34 @@ export function heartbeatService(
         .where(eq(heartbeatRuns.id, run.id));
     }
 
-    const handoffRun = await enqueueWakeup(decision.targetAgentId, {
-      source: "automation",
-      triggerDetail: "system",
-      reason: FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
-      payload: decision.payload,
-      contextSnapshot: {
-        ...decision.contextSnapshot,
-        originIdentityContextId: null,
-        parentRunId: run.id,
-      },
-      idempotencyKey: decision.idempotencyKey,
-      requestedByActorType: "system",
-      requestedByActorId: "heartbeat",
-    });
+    // AF-COST-006 (canatac/paperclip-fleet#1014): enqueueWakeup refuses some
+    // wakes with a 409 (agent paused during the run, budget stop, ...) after
+    // recording them as skipped. That refusal is a skipped handoff, not a
+    // failure of the run's finalization, so it must not abort the steps after it.
+    let handoffRun: Awaited<ReturnType<typeof enqueueWakeup>>;
+    try {
+      handoffRun = await enqueueWakeup(decision.targetAgentId, {
+        source: "automation",
+        triggerDetail: "system",
+        reason: FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
+        payload: decision.payload,
+        contextSnapshot: {
+          ...decision.contextSnapshot,
+          originIdentityContextId: null,
+          parentRunId: run.id,
+        },
+        idempotencyKey: decision.idempotencyKey,
+        requestedByActorType: "system",
+        requestedByActorId: "heartbeat",
+      });
+    } catch (err) {
+      if (!(err instanceof HttpError) || err.status !== 409) throw err;
+      logger.warn(
+        { runId: run.id, issueId: issue.id, status: err.status },
+        "successful run handoff wake was refused; the run's finalization goes on",
+      );
+      return;
+    }
     if (!handoffRun) return;
 
     await addSuccessfulRunHandoffCommentOnce({
